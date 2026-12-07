@@ -90,8 +90,12 @@
 
     let media;
     if (s.photo) {
+      const pendingTag = s.photo.thumb_status === "pending"
+        ? '<span class="thumb-pending-tag"><span class="thumb-spinner" aria-hidden="true"></span>缩略图生成中 · 原图预览</span>'
+        : "";
       media = '<div class="slot-media"><img src="' + esc(s.photo.thumb_url) +
-        '" alt="' + esc(s.photo.original_name) + '" loading="lazy"></div>';
+        '" alt="' + esc(s.photo.original_name) + '" loading="lazy" data-thumb-status="' +
+        esc(s.photo.thumb_status || "ready") + '">' + pendingTag + "</div>";
     } else {
       media = '<div class="slot-media"><div class="slot-placeholder">' + SVG_EMPTY +
         "<span>无合规照片</span></div></div>";
@@ -145,7 +149,8 @@
     }
     return (
       '<tr data-photo-id="' + p.id + '">' +
-      '<td><img class="table-thumb" src="' + esc(p.thumb_url) + '" alt="" loading="lazy"></td>' +
+      '<td><img class="table-thumb" src="' + esc(p.thumb_url) + '" alt="" loading="lazy" data-thumb-status="' +
+        esc(p.thumb_status || "ready") + '"></td>' +
       '<td class="cell-name" title="' + esc(p.original_name) + '">' + esc(p.original_name) + "</td>" +
       "<td>" + esc(p.batch_name) + "</td>" +
       '<td><form method="post" action="/ui/photos/' + p.id + '/reading" class="inline-form js-reading-form">' +
@@ -167,6 +172,8 @@
 
     const versionNum = document.getElementById("version-num");
     if (versionNum) versionNum.textContent = s.version;
+
+    renderThumbStatus(s);
 
     const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
     setText("stat-photos", s.stats.photo_count + "");
@@ -222,6 +229,62 @@
         : '<tr><td colspan="7" class="table-empty">尚无照片。</td></tr>';
     }
   }
+
+  // ---------------------------------------------------------- 缩略图状态 / 跨页同步
+
+  function renderThumbStatus(s) {
+    const host = document.getElementById("thumb-status");
+    if (!host || !s) return;
+    const t = s.thumb_jobs || { pending: 0, ready: 0, failed: 0, total: s.photos ? s.photos.length : 0 };
+    if (t.pending > 0) {
+      host.className = "thumb-job-status is-pending";
+      host.innerHTML =
+        '<span class="thumb-spinner" aria-hidden="true"></span>' +
+        " 缩略图后台生成中：已完成 " + t.ready + " / " + t.total +
+        "；当前用原图预览，完成后自动切换，排位不变。";
+    } else if (t.total > 0) {
+      host.className = "thumb-job-status is-done";
+      host.textContent = t.failed > 0
+        ? "缩略图就绪 " + t.ready + " 张，" + t.failed + " 张生成失败（已回退原图预览）。"
+        : "缩略图已全部就绪（" + t.ready + " 张），预览使用缩略图。";
+    } else {
+      host.className = "thumb-job-status";
+      host.textContent = "";
+    }
+  }
+
+  function thumbSignature(s) {
+    if (!s) return "none";
+    const t = s.thumb_jobs || {};
+    return [t.pending || 0, t.ready || 0, t.failed || 0,
+            s.stats ? s.stats.photo_count : (s.photos || []).length].join("/");
+  }
+
+  // 每 3 秒轻量同步：另一排图页上传/更正/确认导致版本或缩略图状态变化时，
+  // 本页自动重渲染，因此“两个排图页”同时开着时，缩略图生成期间本页的
+  // 确认按钮携带的版本始终最新，不会卡在旧版本上。
+  let thumbCompletionNotified = STATE && STATE.thumb_jobs && STATE.thumb_jobs.pending === 0;
+  setInterval(async () => {
+    try {
+      const r = await apiJSON("/api/state", "GET");
+      const s = r && r.snapshot;
+      if (!s) return;
+      const versionChanged = !STATE || s.version !== STATE.version;
+      const thumbChanged = thumbSignature(s) !== thumbSignature(STATE);
+      const wasPending = !!(STATE && STATE.thumb_jobs && STATE.thumb_jobs.pending > 0);
+      if (versionChanged || thumbChanged) {
+        renderAll(s);
+        if (wasPending && s.thumb_jobs && s.thumb_jobs.pending === 0 &&
+            !thumbCompletionNotified) {
+          thumbCompletionNotified = true;
+          showBanner("success", "后台缩略图已全部生成，预览已切换为缩略图；排图与已确认配对保持不变。");
+        }
+      } else {
+        renderThumbStatus(s);
+      }
+      if (s.thumb_jobs && s.thumb_jobs.pending > 0) thumbCompletionNotified = false;
+    } catch (_) { /* 轮询失败静默，下一轮再试；动作请求自身的错误仍会提示 */ }
+  }, 3000);
 
   // ---------------------------------------------------------- 上传行管理
 
@@ -363,12 +426,29 @@
       const r = await apiJSON("/api/upload", "POST", fd);
       if (r && r.snapshot) {
         renderAll(r.snapshot);
-        showBanner("success", "已上传 " + r.added + " 张照片并完成排图，页面即将刷新…");
-        setTimeout(() => window.location.reload(), 800);
+        resetUploadRows();
+        const pending = r.thumb_pending ||
+          (r.thumb_jobs && r.thumb_jobs.pending) || 0;
+        if (pending > 0) {
+          thumbCompletionNotified = false;
+          showBanner("success",
+            "已整批入账 " + r.added + " 张照片并完成排图；缩略图正在后台生成，" +
+            "当前先用原图预览，完成后自动切换，排位不变。其它页面此时仍可保存标定、确认配对。");
+        } else {
+          thumbCompletionNotified = true;
+          showBanner("success", "已上传 " + r.added + " 张照片并完成排图。");
+        }
       }
     } finally {
       setBusy(btn, false);
     }
+  }
+
+  function resetUploadRows() {
+    if (!rowsHost) return;
+    rowsHost.innerHTML = "";
+    for (let i = 0; i < 3; i += 1) addRow();
+    updateRowCount();
   }
 
   // ---------------------------------------------------------- 动作处理
@@ -437,6 +517,44 @@
     }
   }
 
+  async function handleCalibration(form) {
+    const m = (form.action || "").match(/\/batches\/(\d+)\//);
+    const batchId = (m && m[1]) || form.dataset.batchId;
+    if (!batchId) return;
+    const nameEl = form.querySelector('[name="name"]');
+    const refEl = form.querySelector('[name="ref_reading"]');
+    const dirEl = form.querySelector('[name="direction"]');
+    const ref = (refEl && refEl.value || "").trim();
+    if (!/^[+-]?\d+$/.test(ref)) {
+      showBanner("error", "正对镜头读数 R₀ 必须是整数度。", true);
+      return;
+    }
+    const btn = form.querySelector('button[type="submit"]');
+    setBusy(btn, true);
+    try {
+      const r = await apiJSON("/api/batches/" + batchId + "/calibration", "POST", {
+        name: nameEl ? nameEl.value : "",
+        ref_reading: ref,
+        direction: dirEl ? dirEl.value : "cw",
+      });
+      renderAll(r.snapshot);
+      if (r.invalidated && r.invalidated.length) {
+        showBanner("warning", r.message || "标定已更正，部分确认因超出容差被解除并重排。", true);
+      } else {
+        showBanner("success", "标定已更正并按最新标定重排；仍合规的确认继续锁定。");
+      }
+    } catch (e) {
+      if (e.status === 409 && e.payload && e.payload.snapshot) {
+        renderAll(e.payload.snapshot);
+        showBanner("error", "标定保存遇到状态冲突，已刷新为最新排图：" + e.message, true);
+      } else {
+        showBanner("error", e.message || "标定保存失败", true);
+      }
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
   async function handleReading(form) {
     const photoId = (form.action.match(/\/photos\/(\d+)\//) || [])[1];
     const input = form.querySelector('input[name="reading"]');
@@ -496,6 +614,9 @@
       } else if (form.id === "tie-form") {
         ev.preventDefault();
         handleTie(form);
+      } else if (form.classList.contains("js-calib-form")) {
+        ev.preventDefault();
+        handleCalibration(form);
       } else if (form.classList.contains("js-reading-form")) {
         ev.preventDefault();
         handleReading(form);
@@ -517,4 +638,7 @@
       if (form) form.requestSubmit();
     });
   });
+
+  // 首屏若已有后台缩略图任务（例如上传后刷新过页面），立即显示状态条
+  renderThumbStatus(STATE);
 })();

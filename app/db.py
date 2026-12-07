@@ -41,9 +41,14 @@ CREATE TABLE IF NOT EXISTS photos (
     content_type  TEXT NOT NULL DEFAULT '',
     size          INTEGER NOT NULL DEFAULT 0,
     thumb_name    TEXT,
+    -- 缩略图后台生成状态：pending（已入账，等待/正在生成）、ready（已生成）、
+    -- failed（Pillow 或解码失败，前端回退原图预览）。
+    thumb_status  TEXT NOT NULL DEFAULT 'ready'
+                  CHECK (thumb_status IN ('pending','ready','failed')),
     created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_photos_batch ON photos(batch_id);
+CREATE INDEX IF NOT EXISTS idx_photos_thumb_status ON photos(thumb_status);
 
 CREATE TABLE IF NOT EXISTS placements (
     slot_angle    INTEGER PRIMARY KEY
@@ -76,12 +81,30 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
+    # 写入事务都很短（文件 IO 已移到事务外）；15s 等待足以覆盖偶发写竞争，
+    # 避免其它页面的确认/标定因 5s 超时直接得到 500。
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对旧版本数据库做轻量列迁移（SQLite 不支持 ADD COLUMN 带复杂约束外的变更）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
+    if "thumb_status" not in cols:
+        # 旧库的缩略图在上传时同步生成过：有 thumb_name 即就绪；
+        # 没有的保持“就绪”语义即可——前端按 thumb_name 是否为空回退原图。
+        conn.execute(
+            "ALTER TABLE photos ADD COLUMN thumb_status TEXT NOT NULL DEFAULT 'ready' "
+            "CHECK (thumb_status IN ('pending','ready','failed'))"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_photos_thumb_status ON photos(thumb_status)"
+    )
 
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate(conn)
     for key, value in META_DEFAULTS.items():
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", (key, value)

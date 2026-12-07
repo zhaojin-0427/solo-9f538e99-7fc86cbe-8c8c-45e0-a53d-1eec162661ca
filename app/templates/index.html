@@ -48,7 +48,7 @@
   <section class="panel" aria-labelledby="upload-title">
     <div class="panel-head">
       <h2 id="upload-title">上传照片并填写度盘读数</h2>
-      <p class="panel-desc">至多 {{ snapshot.limits.max_photos }} 张（全站总数）。每行一张照片 + 该照片拍摄时的度盘整度读数；批次可选择已有批次或新建并登记标定。</p>
+      <p class="panel-desc">至多 {{ snapshot.limits.max_photos }} 张（全站总数，入账时按最新库内数量重核）。每行一张照片 + 该照片拍摄时的度盘整度读数；批次可选择已有批次或新建并登记标定。原片保存成功即整批原子入账并排图；缩略图在后台生成，<strong>生成期间不阻塞其它页面保存标定或确认配对</strong>。</p>
     </div>
 
     <form method="post" action="{{ url_for('main.ui_upload') }}" enctype="multipart/form-data" id="upload-form" class="upload-form">
@@ -107,9 +107,10 @@
       </div>
 
       <div class="form-footer">
-        <button type="submit" class="btn btn-primary">上传并排图</button>
-        <span class="field-hint">支持 JPEG / PNG / GIF / WEBP，单张 ≤ 12MB；提交后自动求解并刷新排图。</span>
+        <button type="submit" class="btn btn-primary">上传并整批入账</button>
+        <span class="field-hint">支持 JPEG / PNG / GIF / WEBP，单张 ≤ 12MB；原片齐备即整批入账并排图（全站上限 {{ snapshot.limits.max_photos }} 张，入账时重核），缩略图后台生成、期间用原图预览，完成后自动切换且排位不变。</span>
       </div>
+      <p class="thumb-job-status" id="thumb-status" role="status" aria-live="polite"></p>
     </form>
   </section>
 
@@ -133,7 +134,7 @@
           <div><dt>读数增大时转向</dt><dd>{{ b.direction_label }}</dd></div>
           <div><dt>换算</dt><dd class="formula">α = {% if b.direction == 'cw' %}(读数 − R₀) mod 360{% else %}(R₀ − 读数) mod 360{% endif %}</dd></div>
         </dl>
-        <form method="post" action="{{ url_for('main.ui_batch_calibration', batch_id=b.id) }}" class="calib-form">
+        <form method="post" action="{{ url_for('main.ui_batch_calibration', batch_id=b.id) }}" class="calib-form js-calib-form" data-batch-id="{{ b.id }}">
           <label class="field field-compact"><span>名称</span>
             <input type="text" name="name" value="{{ b.name }}" maxlength="60">
           </label>

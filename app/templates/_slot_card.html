@@ -17,7 +17,11 @@
 
   <div class="slot-media">
     {% if s.photo %}
-      <img src="{{ s.photo.thumb_url }}" alt="{{ s.photo.original_name }}" loading="lazy">
+      <img src="{{ s.photo.thumb_url }}" alt="{{ s.photo.original_name }}" loading="lazy"
+           data-thumb-status="{{ s.photo.thumb_status }}">
+      {% if s.photo.thumb_status == 'pending' %}
+      <span class="thumb-pending-tag"><span class="thumb-spinner" aria-hidden="true"></span>缩略图生成中 · 原图预览</span>
+      {% endif %}
     {% else %}
       <div class="slot-placeholder">
         <svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M4 7h16v12H4z"/><path fill="none" stroke="currentColor" stroke-width="1.6" d="M4 7l3-3h10l3 3"/><circle cx="12" cy="13" r="3"/></svg>

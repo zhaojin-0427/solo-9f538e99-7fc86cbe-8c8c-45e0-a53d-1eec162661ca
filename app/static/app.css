@@ -300,3 +300,61 @@ main.wrap { padding-top: 22px; padding-bottom: 40px; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* ---------------- 后台缩略图状态 ---------------- */
+.thumb-job-status {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--ink-2);
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.thumb-job-status:empty { display: none; }
+.thumb-job-status.is-pending {
+  color: #7c3f06;
+  background: var(--ok-soft);
+  border: 1px solid #f0d6ab;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.thumb-job-status.is-done { color: var(--good); }
+
+.thumb-spinner {
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(180, 83, 9, .28);
+  border-top-color: var(--ok);
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  animation: thumb-spin .8s linear infinite;
+}
+.thumb-pending-tag {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(28, 36, 51, .72);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  padding: 5px 8px;
+  border-radius: 999px;
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+.thumb-pending-tag .thumb-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 2px;
+  border-color: rgba(255, 255, 255, .35);
+  border-top-color: #ffd98a;
+}
+.slot-media img[data-thumb-status="pending"] { opacity: .82; }
+
+@keyframes thumb-spin { to { transform: rotate(360deg); } }

@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, Iterator
-
-from flask import current_app
 
 from .geometry import (
     DIRECTION_LABELS,
@@ -27,8 +25,9 @@ from .geometry import (
     parse_degree_int,
     photo_angle,
 )
-from .imaging import delete_photo_files, save_photo
+from .imaging import delete_photo_files, delete_upload_only, save_original
 from .solver import PhotoView, SolveResult, solve_arrangement
+from .thumbnail_worker import get_worker
 
 
 # ---------------------------------------------------------------- 异常
@@ -73,14 +72,36 @@ class ConflictError(ServiceError):
     status = 409
 
 
+class DatabaseBusyError(ServiceError):
+    """SQLite 写锁等待超时：事务已回滚，调用方可提示重试（不应再出现 500）。"""
+    code = "database_busy"
+    status = 503
+
+
 # ---------------------------------------------------------------- 事务
 
 @contextmanager
 def write_tx(conn: sqlite3.Connection) -> Iterator[None]:
-    conn.execute("BEGIN IMMEDIATE")
+    """短写事务。
+
+    文件落盘/缩略图等慢 IO 必须在事务外完成；这里只包数据库操作。
+    锁等待超时统一转成 :class:`DatabaseBusyError`（503），避免裸
+    ``sqlite3.OperationalError`` 变成 500。
+    """
     try:
+        conn.execute("BEGIN IMMEDIATE")
         yield
         conn.execute("COMMIT")
+    except sqlite3.OperationalError as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise DatabaseBusyError(
+                "数据库正忙（写入锁等待超时），请稍后重试；当前排图未被修改"
+            ) from exc
+        raise
     except Exception:
         try:
             conn.execute("ROLLBACK")
@@ -151,9 +172,14 @@ def _fetch_photo_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 def photo_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     get = row.__getitem__ if isinstance(row, sqlite3.Row) else lambda k: row[k]
+    keys = row.keys() if hasattr(row, "keys") else list(row.keys())
     angle = photo_angle(get("reading"), get("ref_reading"), get("direction"))
     thumb = get("thumb_name")
     stored = get("stored_name")
+    if "thumb_status" in keys:
+        thumb_status = get("thumb_status") or ("ready" if thumb else "pending")
+    else:  # 兼容未迁移的旧行/手工 dict
+        thumb_status = "ready" if thumb else "pending"
     return {
         "id": get("id"),
         "batch_id": get("batch_id"),
@@ -163,7 +189,9 @@ def photo_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "original_name": get("original_name"),
         "content_type": get("content_type") or "",
         "size": get("size") or 0,
+        "thumb_status": thumb_status,
         "url": f"/media/uploads/{stored}",
+        # 缩略图未就绪时回退原图预览；worker 回写 thumb_name 后前端轮询即切换
         "thumb_url": f"/media/thumbs/{thumb}" if thumb else f"/media/uploads/{stored}",
     }
 
@@ -245,6 +273,10 @@ def build_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     confirmed_count = sum(1 for s in slots_out if s["confirmed"])
     total_diff = sum(s["diff"] or 0 for s in slots_out)
 
+    thumb_pending = sum(1 for p in photos if p.get("thumb_status") == "pending")
+    thumb_failed = sum(1 for p in photos if p.get("thumb_status") == "failed")
+    thumb_ready = sum(1 for p in photos if p.get("thumb_status") == "ready")
+
     return {
         "version": version,
         "tie_break": tie_break,
@@ -260,6 +292,12 @@ def build_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "photos": photos,
         "slots": slots_out,
         "missing": missing,
+        "thumb_jobs": {
+            "pending": thumb_pending,
+            "ready": thumb_ready,
+            "failed": thumb_failed,
+            "total": len(photos),
+        },
         "stats": {
             "photo_count": len(photos),
             "batch_count": len(batches),
@@ -269,6 +307,8 @@ def build_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
             "confirmed_count": confirmed_count,
             "total_diff": total_diff,
             "remaining_photo_capacity": MAX_PHOTOS - len(photos),
+            "thumb_pending": thumb_pending,
+            "thumb_failed": thumb_failed,
         },
     }
 
@@ -395,6 +435,33 @@ def update_batch_calibration(
 
 # ---------------------------------------------------------------- 照片上传
 
+@dataclass
+class IngestOutcome:
+    """整批入账结果。
+
+    同时保持与旧版 ``add_photos`` 返回值的二元解包兼容：
+    ``result, added = services.add_photos(...)``。
+    """
+    result: SolveResult
+    added: int
+    batch_id: int
+    photo_ids: list[int]
+    thumb_pending: int
+
+    def __iter__(self):
+        yield self.result
+        yield self.added
+
+
+def _cleanup_staged(written_names: list[str]) -> None:
+    """整批失败时删除本次已写到 uploads/ 的原图（尽力而为）。"""
+    for name in written_names:
+        try:
+            delete_upload_only(name)
+        except Exception:  # noqa: BLE001 - 清理失败不应掩盖原始错误
+            pass
+
+
 def add_photos(
     conn: sqlite3.Connection,
     items: list[dict[str, Any]],
@@ -403,94 +470,140 @@ def add_photos(
     new_batch_name: Any = None,
     new_ref_reading: Any = None,
     new_direction: Any = None,
-) -> tuple[SolveResult, int]:
-    """items: [{"filename": str, "data": bytes, "reading": str|int}, ...]
+) -> IngestOutcome:
+    """把一批照片“整批”暂存并原子入账。
+
+    items: [{"filename": str, "data": bytes, "reading": str|int}, ...]
 
     批次二选一：已存在的 ``batch_id``，或提供新批次标定三要素。
+
+    流程（修复“缩略图生成阻塞其它页确认”）：
+
+    1. 全部读数/内容先做纯解析校验，不碰数据库与磁盘；
+    2. **事务外**逐张保存原图（魔数/大小校验 + 写盘）。任一张失败：
+       清理已写原图并抛错——此时尚未开事务、未建批次，清单/排图毫无变化；
+    3. 开一个短 ``BEGIN IMMEDIATE`` 事务：
+       - 按**当前库内照片数**重核全站 24 张上限（并发上传在此串行判定）；
+       - 定位已有批次，或插入新批次（重名/非法在此回滚，新建批次一并撤销）；
+       - 插入照片（``thumb_status='pending'``，预览先回退原图）；
+       - 按最新标定整体重排，已确认且仍合规的配对作为硬锁定保留；
+       - 提交。任一步失败：事务回滚 + 删除本批原图，清单与排图都不显示；
+    4. 提交成功后把缩略图任务交给后台 worker；缩略图回写不改变排图与版本，
+       前端轮询后把原图预览换成缩略图，排位照旧。
     """
     if not items:
         raise ValidationError("没有收到照片文件")
     if len(items) > MAX_PHOTOS:
         raise ValidationError(f"一次最多上传 {MAX_PHOTOS} 张照片")
 
-    # 先在事务外/内做全部参数与文件校验，避免半成品
+    # ---- 1) 参数与内容纯校验
     parsed: list[tuple[str, int, bytes]] = []
     for i, item in enumerate(items):
         reading = _parse_degree(item.get("reading"), f"第 {i + 1} 张照片读数")
         data = item.get("data") or b""
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise ValidationError(f"第 {i + 1} 张照片文件为空")
-        parsed.append((str(item.get("filename") or f"photo_{i+1}"), reading, bytes(data)))
+        parsed.append((str(item.get("filename") or f"photo_{i+1}"),
+                       reading, bytes(data)))
 
-    with write_tx(conn):
-        count_row = conn.execute("SELECT COUNT(*) AS c FROM photos").fetchone()
-        existing = int(count_row["c"])
-        if existing + len(parsed) > MAX_PHOTOS:
-            raise ValidationError(
-                f"照片总数将达到 {existing + len(parsed)} 张，超过上限 {MAX_PHOTOS}；"
-                f"当前已有 {existing} 张，请先删除部分照片"
-            )
-
-        if batch_id not in (None, "", "null"):
-            try:
-                bid = int(batch_id)
-            except (TypeError, ValueError):
-                raise ValidationError("batch_id 无效")
-            batch = conn.execute("SELECT id FROM batches WHERE id=?", (bid,)).fetchone()
-            if batch is None:
-                raise NotFoundError(f"批次 #{bid} 不存在")
-            target_batch_id = bid
-        else:
-            if not (new_batch_name and str(new_batch_name).strip()):
-                raise ValidationError("请选择已有批次，或填写新批次名称")
-            ref = _parse_degree(new_ref_reading, "新批次正对读数")
-            direction = _validate_direction(new_direction or "")
-            name = _validate_batch_name(str(new_batch_name), conn)
-            cur = conn.execute(
-                "INSERT INTO batches(name, ref_reading, direction) VALUES(?,?,?)",
-                (name, ref, direction),
-            )
-            target_batch_id = int(cur.lastrowid)
-
-        # 落盘（校验魔数/大小/缩略图）；失败则回滚事务并清理已写文件
-        saved: list[dict[str, Any]] = []
-        written: list[str] = []
+    # 批次目标的纯校验（名称唯一性等在事务内复查，避免并发同名穿透）
+    existing_batch_id: int | None = None
+    new_batch_spec: tuple[str, int, str] | None = None
+    if batch_id not in (None, "", "null"):
         try:
-            for filename, reading, data in parsed:
-                info = save_photo(data, filename)
-                written.append(info["stored_name"])
-                saved.append((reading, info))
-        except ServiceError:
-            for name in written:
-                _unlink_upload(name)
-            raise
-        except ValueError as exc:
-            for name in written:
-                _unlink_upload(name)
-            raise ValidationError(str(exc)) from exc
+            existing_batch_id = int(batch_id)
+        except (TypeError, ValueError):
+            raise ValidationError("batch_id 无效")
+    else:
+        if not (new_batch_name and str(new_batch_name).strip()):
+            raise ValidationError("请选择已有批次，或填写新批次名称")
+        name = str(new_batch_name).strip()
+        if len(name) > 60:
+            raise ValidationError("批次名称最长 60 个字符")
+        ref = _parse_degree(new_ref_reading, "新批次正对读数")
+        direction = _validate_direction(new_direction or "")
+        new_batch_spec = (name, ref, direction)
 
-        for reading, info in saved:
-            conn.execute(
-                "INSERT INTO photos(batch_id, reading, stored_name, original_name, "
-                "content_type, size, thumb_name) VALUES(?,?,?,?,?,?,?)",
-                (target_batch_id, reading, info["stored_name"],
-                 info["original_name"], info["content_type"], info["size"],
-                 info["thumb_name"]),
-            )
+    # ---- 2) 事务外保存原图：慢 IO / 魔数校验不持有 SQLite 写锁
+    saved: list[tuple[int, dict[str, Any]]] = []
+    written_names: list[str] = []
+    try:
+        for filename, reading, data in parsed:
+            info = save_original(data, filename)
+            saved.append((reading, info))
+            written_names.append(str(info["stored_name"]))
+    except ServiceError:
+        _cleanup_staged(written_names)
+        raise
+    except ValueError as exc:
+        _cleanup_staged(written_names)
+        raise ValidationError(str(exc)) from exc
 
-        result = _rearrange(conn)
-        added = len(saved)
-    return result, added
+    # ---- 3) 短事务整批入账；任何失败都回滚并清理原图
+    photo_ids: list[int] = []
+    try:
+        with write_tx(conn):
+            count_row = conn.execute("SELECT COUNT(*) AS c FROM photos").fetchone()
+            existing_count = int(count_row["c"])
+            if existing_count + len(saved) > MAX_PHOTOS:
+                raise ValidationError(
+                    f"照片总数将达到 {existing_count + len(saved)} 张，"
+                    f"超过上限 {MAX_PHOTOS}；当前已有 {existing_count} 张，"
+                    "请先删除部分照片"
+                )
+
+            if existing_batch_id is not None:
+                batch = conn.execute(
+                    "SELECT id FROM batches WHERE id=?", (existing_batch_id,)
+                ).fetchone()
+                if batch is None:
+                    raise NotFoundError(f"批次 #{existing_batch_id} 不存在")
+                target_batch_id = existing_batch_id
+            else:
+                assert new_batch_spec is not None
+                name, ref, direction = new_batch_spec
+                _validate_batch_name(name, conn)
+                cur = conn.execute(
+                    "INSERT INTO batches(name, ref_reading, direction) VALUES(?,?,?)",
+                    (name, ref, direction),
+                )
+                target_batch_id = int(cur.lastrowid)
+
+            for reading, info in saved:
+                cur = conn.execute(
+                    "INSERT INTO photos(batch_id, reading, stored_name, original_name, "
+                    "content_type, size, thumb_name, thumb_status) "
+                    "VALUES(?,?,?,?,?,?,NULL,'pending')",
+                    (target_batch_id, reading, info["stored_name"],
+                     info["original_name"], info["content_type"], info["size"]),
+                )
+                photo_ids.append(int(cur.lastrowid))
+
+            # 按最新标定/当前确认整体重排；仍合规的确认由求解器硬锁定保留
+            result = _rearrange(conn)
+    except Exception:
+        # write_tx 已回滚（新建批次/照片插入全部撤销）；删除暂存原图，
+        # 保证清单与排图都不显示本次上传。
+        _cleanup_staged(written_names)
+        raise
+
+    # ---- 4) 提交成功：后台生成缩略图并逐张回写（不推进版本、不动排位）
+    worker = get_worker()
+    if worker is not None:
+        for pid, (_reading, info) in zip(photo_ids, saved):
+            worker.enqueue(pid, str(info["stored_name"]))
+
+    return IngestOutcome(
+        result=result,
+        added=len(saved),
+        batch_id=target_batch_id,
+        photo_ids=photo_ids,
+        thumb_pending=len(saved),
+    )
 
 
 def _unlink_upload(stored_name: str) -> None:
-    try:
-        upload_dir = Path(current_app.config["DATA_DIR"]) / "uploads"
-        p = upload_dir / stored_name
-        if p.exists():
-            p.unlink()
-    except Exception:
-        pass
+    delete_upload_only(stored_name)
 
 
 def update_photo_reading(conn: sqlite3.Connection, photo_id: int,

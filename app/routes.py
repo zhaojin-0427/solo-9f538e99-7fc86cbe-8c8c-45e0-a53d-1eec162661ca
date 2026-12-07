@@ -167,7 +167,7 @@ def api_upload() -> Any:
         return jsonify({"ok": False, "error": "validation",
                         "message": "没有收到照片文件（字段名应为 photos，或逐行 photo_N）"}), 400
     try:
-        _result, added = services.add_photos(
+        outcome = services.add_photos(
             conn, items,
             batch_id=request.form.get("batch_id") or None,
             new_batch_name=request.form.get("new_batch_name") or None,
@@ -175,9 +175,17 @@ def api_upload() -> Any:
             new_direction=request.form.get("new_direction") or None,
         )
     except ServiceError as exc:
+        # 含整批退回：校验失败/上限/重名/落盘失败时事务已回滚、暂存原图已清理
         return _api_error(exc)
     snapshot = build_snapshot(conn)
-    return jsonify({"ok": True, "added": added, "snapshot": snapshot}), 201
+    return jsonify({
+        "ok": True,
+        "added": outcome.added,
+        "batch_id": outcome.batch_id,
+        "thumb_pending": outcome.thumb_pending,
+        "thumb_jobs": snapshot.get("thumb_jobs"),
+        "snapshot": snapshot,
+    }), 201
 
 
 @bp.post("/ui/upload")
@@ -187,16 +195,20 @@ def ui_upload() -> Any:
         items = _parse_upload_items(request)
         if not items:
             raise ValidationError("请至少为一行选择照片并填写读数")
-        _result, added = services.add_photos(
+        outcome = services.add_photos(
             conn, items,
             batch_id=request.form.get("batch_id") or None,
             new_batch_name=request.form.get("new_batch_name") or None,
             new_ref_reading=request.form.get("new_ref_reading") or None,
             new_direction=request.form.get("new_direction") or None,
         )
-        flash(f"已上传 {added} 张照片并完成排图。", "success")
+        flash(
+            f"已整批入账 {outcome.added} 张照片并完成排图。"
+            "缩略图正在后台生成，期间先用原图预览，完成后自动切换，排位不变。",
+            "success",
+        )
     except ServiceError as exc:
-        flash(exc.message, "error")
+        flash("上传被整批退回，清单与排图均未变化：" + exc.message, "error")
     return redirect(url_for("main.index"))
 
 

@@ -118,18 +118,21 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
 ```
 /workspace
 ├── app/
-│   ├── __init__.py      # Flask 应用工厂、配置、启动建库
+│   ├── __init__.py      # Flask 应用工厂、配置、启动建库、启动缩略图 worker
 │   ├── geometry.py      # 角度映射、圆周差、整数读数解析、常量
-│   ├── db.py            # SQLite 连接(WAL/FK/busy_timeout)、schema、meta
+│   ├── db.py            # SQLite 连接(WAL/FK/busy_timeout)、schema、旧库迁移、meta
 │   ├── solver.py        # 最大基数匹配 + 字典序并列选法（最小费用最大流）
-│   ├── imaging.py       # 魔数识别图片、落盘、Pillow 缩略图(含 EXIF 方向)
-│   ├── services.py      # 事务与全部业务规则、旧页核对、快照组装
+│   ├── imaging.py       # 魔数识别、原图落盘 save_original、Pillow 缩略图 make_thumbnail
+│   ├── thumbnail_worker.py # 后台缩略图队列：入账后异步生成/回写、启动恢复 pending
+│   ├── services.py      # 事务与全部业务规则、两阶段整批入账与回滚、旧页核对、快照组装
 │   ├── routes.py        # 页面、/api/* JSON、/ui/* 表单、/media/*、healthz
 │   ├── templates/       # base.html / index.html / _slot_card.html
 │   └── static/          # app.css / app.js（无外部 CDN 依赖）
 ├── tests/
-│   ├── selftest.py      # 75 项断言的自测（进程内或 --live 真实服务器）
+│   ├── selftest.py      # 117 项断言的自测（进程内或 --live 真实服务器）
+│   ├── demo_two_pages.py# 两个排图页并发确认/标定 + 整批退回演示（--live/--spawn）
 │   └── run_selftest.sh
+├── FIX_REPORT.md        # 本次“缩略图阻塞确认/500”修复的交付说明与实测结果
 ├── wsgi.py              # Gunicorn/Flask 入口
 ├── Dockerfile
 ├── docker-compose.yml
@@ -141,7 +144,8 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
 
 - `batches(id, name UNIQUE, ref_reading, direction CHECK in cw/ccw, 时间戳)`
 - `photos(id, batch_id FK, reading 原始整度, stored_name, original_name,
-  content_type, size, thumb_name, created_at)`
+  content_type, size, thumb_name, thumb_status(pending/ready/failed), created_at)`；
+  `thumb_status` 由后台缩略图 worker 回写，旧库启动时自动 `ALTER TABLE` 迁移。
 - `placements(slot_angle PK CHECK ∈ 12 个角位, photo_id UNIQUE FK ON DELETE SET NULL,
   confirmed, confirmed_at, updated_at)`；启动时补齐 12 行。
   `photo_id UNIQUE` 从数据库层保证一张照片最多占一个角位。
@@ -165,6 +169,33 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
    避免照片跨位移动的中间态触发 `photo_id` UNIQUE 瞬时冲突
    （SQLite 唯一索引中多个 NULL 不冲突）。
 
+### 上传两阶段入账与后台缩略图（缩略图生成不再阻塞其它页）
+
+旧实现把 Pillow 缩略图生成放在上传写事务内，大照片一批会让
+`BEGIN IMMEDIATE` 写锁持有十几秒，另一页的确认/标定等锁 5s 后得到 500
+（详见 `FIX_REPORT.md` 的复现与修复记录）。现链路：
+
+1. **纯校验**：全部读数严格解析、文件非空/大小检查；
+2. **事务外暂存原片**：`imaging.save_original()` 只做魔数识别与写
+   `uploads/`，不生成缩略图、不碰数据库；任一张失败即删除已写文件并返回
+   400——此时未开事务、未建批次；
+3. **短事务整批入账**：`BEGIN IMMEDIATE` 内按当前库内 `COUNT(*)` 重核
+   全站 24 张上限（并发上传串行判定）→ 定位/新建批次 → 插入
+   `thumb_status='pending'` 的照片 → `_rearrange()` 按最新标定重排并保留
+   仍合规确认 → 提交。任一步失败：事务回滚（新建批次一并撤销）+ 删除本批
+   暂存原图，清单与排图都不显示；
+4. **后台缩略图**：提交后 `ThumbnailWorker` 单守护线程队列逐张生成
+   480px JPEG 并单行回写 `thumb_name/thumb_status`；回写不推进
+   `state_version`、不动排位。未就绪时快照 `thumb_url` 回退原图，
+   前端 3s 轮询到 pending=0 后自动换成缩略图。进程重启时扫描
+   `pending` 行重新入队。
+5. SQLite `busy_timeout=15000`，锁等待超时在服务层转为 503
+   `database_busy`（事务已回滚），不再裸奔成 500。
+
+实测：用阻塞式缩略图钩子模拟“一直生成中”，另一页确认/标定均在数毫秒内
+200（修复前为 5.0s 后 500）；演示脚本 `tests/demo_two_pages.py` 对真实
+Gunicorn 的 24 项核对全部通过。
+
 ### 旧页面确认的核对链（`services.confirm_pair`）
 
 在单个 `BEGIN IMMEDIATE` 事务内依次核对，失败即回滚、当前排图不变：
@@ -182,10 +213,16 @@ API 的 409 响应携带 `snapshot`，前端据此无刷新重渲染并显示置
 ### 前端
 
 - 服务端 Jinja 首屏渲染完整排图（禁用 JS 也可用）；
-- `app.js` 内嵌最新快照 JSON，确认/取消/选法/读数/删除/上传均走 `/api/*`，
-  成功后用同构渲染函数重建角位网格、欠拍列表与照片表；
-- 上传行支持逐行选图+读数、多选自动建行、缩略图预览、最多 24 行；
+- `app.js` 内嵌最新快照 JSON，确认/取消/选法/读数/删除/批次标定/上传均走 `/api/*`，
+  成功后用同构渲染函数重建角位网格、欠拍列表与照片表；批次标定表单同时保留
+  原生 `/ui/*` 提交作为无 JS 回退；
+- 每 3s 轮询 `/api/state`，版本或缩略图状态变化时重渲染：两个排图页同开时，
+  一页上传/更正/确认会自动同步到另一页，缩略图就绪后预览自动从原图换成缩略图；
+- 上传行支持逐行选图+读数、多选自动建行、本地缩略图预览、最多 24 行；
+  上传成功后重置行并显示后台缩略图进度状态条；
 - 所有文案/样式/脚本本地提供，无 CDN 与外部字体依赖，适合离线内网部署。
+- 两个排图页并发与整批退回的可重复演示：`python3 tests/demo_two_pages.py --live http://localhost:8000`
+  （或 `--spawn` 本机起 Gunicorn），详见 `FIX_REPORT.md` 第 5 节。
 
 ---
 
@@ -197,8 +234,8 @@ API 的 409 响应携带 `snapshot`，前端据此无刷新重渲染并显示置
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /healthz` | 健康检查 `{"status":"ok"}` |
-| `GET /api/state` | 完整快照：版本、选法、批次、照片(含换算角)、12 角位、欠拍、统计 |
-| `POST /api/upload` | multipart：重复字段 `photos`+`readings`（按序配对），或表单行 `photo_N`+`reading_N`；`batch_id` 或 `new_batch_name/new_ref_reading/new_direction` |
+| `POST /api/upload` | multipart：重复字段 `photos`+`readings`（按序配对），或表单行 `photo_N`+`reading_N`；`batch_id` 或 `new_batch_name/new_ref_reading/new_direction`。原片齐备即整批原子入账（201，返回 `added/batch_id/thumb_pending/thumb_jobs/snapshot`），缩略图后台生成；任一张原片失败或入账失败整批退回（400/503），新批次与暂存文件一并清理 |
+| `GET /api/state` | 完整快照：版本、选法、批次、照片(含换算角与 `thumb_status`)、12 角位、欠拍、统计、`thumb_jobs`（缩略图 pending/ready/failed 计数） |
 | `POST /api/batches` | 新建批次 `{name, ref_reading, direction:"cw"\|"ccw"}` |
 | `POST /api/batches/<id>/calibration` | 更正标定 `{name?, ref_reading, direction}`，返回 `invalidated` 与最新快照 |
 | `POST /api/photos/<id>/reading` | 更正单张读数 `{reading}`（整度），同样解除失效确认并重排 |
@@ -236,8 +273,12 @@ curl -s http://localhost:8000/api/state | python3 -m json.tool
 ```bash
 $ python3 tests/selftest.py
 ...
-==== 结果：75 通过，0 失败 ====
+==== 结果：117 通过，0 失败 ====
 ```
+
+（2026-12-07 阻塞修复后：原 75 项全部保持通过，新增 T11/T12 共 42 项。
+本沙箱用 `requirements.txt` 同版本依赖的 venv 执行；`./tests/run_selftest.sh`
+同样 117/0。）
 
 覆盖：
 
@@ -260,6 +301,18 @@ $ python3 tests/selftest.py
   白盒篡改 placements 后服务层合规守卫抛 `PairNotCompliantError` 并回滚；
   无 JS 表单 `/ui/tie-break`、旧版 `/ui/slots/0/confirm` 的重定向+Flash；
   **用同一 DATA_DIR 新建应用模拟重启**，照片数/版本/选法/12 角位持久化。
+- **阻塞修复专项 T11（21 项，进程内）**：用可阻塞的缩略图钩子把后台
+  worker 停在“生成中”窗口（不持 DB 锁），断言：新批 4 张已整批入账且快照
+  `thumb_jobs.pending=4`、首页 HTML 含 pending 角标；窗口内另一页确认 30°
+  与标定 R0 0→10 均 200 且耗时 <5s（实测个位数毫秒），两处锁定按新标定
+  角差 10° 仍保留、`invalidated=[]`；旧版本确认仍 409 stale 且快速；
+  释放钩子后缩略图全部 ready、新照片切换 `/media/thumbs/`、磁盘 JPEG 落盘、
+  版本不推进、12 角位映射与两处确认完全不变。
+- **整批退回专项 T12（21 项，进程内）**：混合批次含非图片 → 400 且照片/
+  批次计数为 0、`uploads/thumbs` 清空、DB 无行；库满 24 后新批 → 400 上限、
+  新批次回滚、暂存文件清理；库内 12 时两个并发新批各 12 → 恰一个 201、
+  一个 400，最终 24 张且失败方文件清理；白盒让入账阶段 `_rearrange` 抛错
+  → 500 且事务回滚/文件清理，之后新应用上传恢复正常。
 
 ### 6.2 真实 Gunicorn + HTTP（已执行）
 
@@ -296,17 +349,41 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
   `published: "18080" → target: 8000`。
 - `python3 -m py_compile` 对 `app/*.py`、`tests/selftest.py`、`wsgi.py` 全部通过。
 
-### 6.5 本环境未能执行的部分（如实说明）
+### 6.5 阻塞修复专项：复现对照、两页演示与 jsdom（2026-12-07，已执行）
+
+- **修复前复现**（慢缩略图钩子，每张 sleep 3s）：并发确认与并发标定均
+  `500 database is locked`，各等待 **5.0s**；上传请求持续 12.0s。
+  **修复后同一脚本**：确认/标定均 `200`（约 0ms），上传 `201` 0.0s。
+- **真实 Gunicorn live 全套**：同 Docker CMD 参数（1 worker/8 threads）
+  跑 `selftest.py --live` → **56 通过，0 失败**，访问日志无 5xx、错误日志
+  无锁异常；后台 worker 实际生成并被 `/media/thumbs/` 引用。
+- **两个排图页演示** `tests/demo_two_pages.py --spawn`（真实 Gunicorn +
+  10 张 4200×2800 夹具大图）→ **24 项核对全部通过**：观察到缩略图
+  pending 窗口；窗口内页 B 确认 30° 耗时 **6ms/200**、标定更正
+  **8ms/200** 且两处锁定保留、旧版提交 **4ms/409**；缩略图换图后排位与
+  版本不变；坏原片与 24 上限两类整批退回均核对清单/批次/磁盘。
+  对接 Compose 的命令：`python3 tests/demo_two_pages.py --live http://localhost:8000`。
+- **jsdom 前端运行时**：jsdom 24 + Node 22 加载真实页面与真实 `app.js`，
+  16 项交互核对全过（`JSDOM_RUNTIME_OK`），含新增的 AJAX 标定与 3s 轮询，
+  无脚本错误；`node --check app/static/app.js` 通过。
+- **Compose 校验**：官方 `docker-compose` v2.32.4 独立二进制
+  `config` 渲染通过；`HOST_PORT=18080` 端口映射正确。
+- 完整修复说明、改动清单与证据见 **`FIX_REPORT.md`**。
+
+### 6.6 本环境未能执行的部分（如实说明）
 
 - 当前沙箱**没有 Docker 守护进程**（无 `docker`/`docker-compose` 命令、
   无 `/var/run/docker.sock`、无 sudo），因此**未实际执行
   `docker compose build/up`**。已做的替代验证：Compose 文件经真实 compose
-  二进制 `config` 校验；应用用 `requirements.txt` 中固定的同版本依赖
+  v2.32.4 二进制 `config` 校验；应用用 `requirements.txt` 中固定的同版本依赖
   （Flask 3.1.1 / gunicorn 23.0.0 / Pillow 11.3.0，本机 Python 3.11.2）
-  在 Gunicorn 下完成全部 HTTP 与 JS 运行时自测。
+  在与 Dockerfile 相同的 Gunicorn 参数下完成 117 项进程内、56 项 live HTTP、
+  24 项两页演示与 16 项 jsdom 核对。
   Docker 镜像基础为 `python:3.12-slim`，上述依赖均提供 cp312 wheel，
-  但**首次在目标 Docker 环境构建仍建议按第 1 节跑一遍并执行
-  `./tests/run_selftest.sh --live http://localhost:8000`**。
+  新增的 `app/thumbnail_worker.py` 是标准库线程/队列、随 `COPY app ./app`
+  进入镜像、无新依赖；**首次在目标 Docker 环境构建仍建议按第 1 节跑一遍并执行
+  `./tests/run_selftest.sh --live http://localhost:8000` 与
+  `python3 tests/demo_two_pages.py --live http://localhost:8000`**。
 - 未用真实相机原片与真实桌面浏览器人工走查；前端行为由 jsdom 模拟事件验证，
   视觉细节建议人工过目。
 
@@ -314,8 +391,12 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
 
 ## 7. 待补事项 / 已知限制
 
-1. **Docker 实机构建验证**：在有 Docker 的机器执行 `docker compose up --build`
-   并跑一次 live 自测（本沙箱缺守护进程）。
+1. **Docker 实机构建与两页人工演示验证**：本沙箱缺 Docker 守护进程，
+   已用同版本依赖 + 相同 Gunicorn 参数完成等价验证（见 6.5/6.6 与
+   `FIX_REPORT.md`）；在有 Docker 的机器执行 `docker compose up --build -d`
+   后，建议跑 `./tests/run_selftest.sh --live http://localhost:8000` 与
+   `python3 tests/demo_two_pages.py --live http://localhost:8000`，
+   并在两个浏览器标签页人工走查缩略图生成期间的确认/标定。
 2. **多用户/鉴权**：当前为单机单展品、无登录；`SECRET_KEY` 有开发默认值。
    若部署到共享网络，请设置强 `SECRET_KEY` 并置于反向代理/访问认证之后。
 3. **读数精度**：按需求只接受**整度**读数（严格拒绝小数）；

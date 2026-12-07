@@ -31,7 +31,7 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
     )
     app.config["MAX_FILE_BYTES"] = app.config["MAX_FILE_MB"] * 1024 * 1024
 
-    # 初始化数据库（启动即建表、补齐 12 角位）
+    # 初始化数据库（启动即建表、补齐 12 角位、旧库迁移）
     conn = connect(app.config["DATABASE_PATH"])
     try:
         init_db(conn)
@@ -40,5 +40,10 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
 
     from .routes import register_routes
     register_routes(app)
+
+    # 后台缩略图 worker：整批入账后异步生成缩略图，不阻塞任何 HTTP 请求/写事务。
+    # 单 Gunicorn worker 进程内只有一个 worker 线程；守护线程随进程退出。
+    from .thumbnail_worker import ThumbnailWorker
+    app.extensions["thumb_worker"] = ThumbnailWorker(app)
 
     return app

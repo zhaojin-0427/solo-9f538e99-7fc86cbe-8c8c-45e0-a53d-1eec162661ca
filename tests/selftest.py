@@ -15,6 +15,8 @@ import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
@@ -605,6 +607,423 @@ def test_confirm_compliance_guard(suite: Suite) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_thumbnail_concurrency(suite: Suite) -> None:
+    """T11 头条修复回归：缩略图在后台“卡住”生成时，另一页的确认/标定
+    必须秒级成功（不再因 SQLite 写锁被占而挂起 5s 后 500）；
+    缩略图完成后预览切换、排位与已办确认保持不变。"""
+    suite.section("T11 缩略图生成期间的跨页并发（阻塞式缩略图钩子）")
+    import shutil
+    from app import create_app
+    from app import imaging as imaging_mod
+
+    d = tempfile.mkdtemp(prefix="ring-selftest-thumb-conc-")
+    app = create_app(data_dir=d)
+    ad = FlaskAdapter(app)
+    ad_upload = FlaskAdapter(app)
+    worker = app.extensions["thumb_worker"]
+
+    try:
+        # 基线：6 张精确照片（0..150），并在 0° 建一个既有锁定
+        base_readings = [0, 30, 60, 90, 120, 150]
+        base_files = [("photos", f"base-{r}.png", png_bytes((30 + r // 3, 80, 200), r))
+                      for r in base_readings]
+        st, payload, _ = ad.upload(
+            "/api/upload",
+            {"new_batch_name": "并行基线批", "new_ref_reading": "0",
+             "new_direction": "cw", "readings": [str(r) for r in base_readings]},
+            base_files,
+        )
+        suite.check("T11 基线上传 6 张 -> 201", st == 201, f"{st} {payload}")
+        s = snap(ad)
+        p0 = photo_at(s, 0)["id"]
+        v = s["version"]
+        st, payload, _ = ad.post_json("/api/slots/0/confirm",
+                                      {"base_version": v, "photo_id": p0})
+        suite.check("T11 基线 0° 确认 -> 200", st == 200 and payload.get("ok"), f"{st}")
+        s = snap(ad)
+        v_lock = s["version"]
+        suite.check("T11 基线 0° 已锁定", slot(s, 0)["confirmed"] is True)
+        worker.join_tasks(timeout=20)  # 排空基线缩略图，避免干扰钩子计数
+
+        # 给缩略图生成装一个“可阻塞”的钩子：worker 进入后停在事件上，
+        # 精确模拟“一批照片还在生成缩略图”的长时间窗口（且不持任何 DB 锁）。
+        thumb_started = threading.Event()
+        release_thumb = threading.Event()
+        real_make_thumbnail = imaging_mod.make_thumbnail
+
+        def blocking_make(data, stem):
+            thumb_started.set()
+            release_thumb.wait(timeout=60)
+            return real_make_thumbnail(data, stem)
+
+        imaging_mod.make_thumbnail = blocking_make
+        upload_outcome: dict = {}
+
+        def upload_new_batch():
+            files = [("photos", f"slow-{r}.png", png_bytes((r * 3 % 255, 90, 160), 70 + r))
+                     for r in (180, 210, 240, 270)]
+            t0 = time.time()
+            st_u, p_u, _ = ad_upload.upload(
+                "/api/upload",
+                {"new_batch_name": "慢缩略图批", "new_ref_reading": "0",
+                 "new_direction": "cw", "readings": ["180", "210", "240", "270"]},
+                files,
+            )
+            # 注意：嵌套线程内必须 mutate 外层 dict（直接赋值会变成该函数局部变量）
+            upload_outcome["status"] = st_u
+            upload_outcome["payload"] = p_u
+            upload_outcome["elapsed"] = time.time() - t0
+
+        th = threading.Thread(target=upload_new_batch, name="t11-upload")
+        th.start()
+        suite.check("T11 等待后台缩略图进入阻塞窗口", thumb_started.wait(15),
+                    "缩略图 worker 未进入生成钩子")
+
+        # 等整批已入账（原片齐备即提交，不等待缩略图）
+        s_now = None
+        for _ in range(50):
+            s_now = snap(ad)
+            if s_now["stats"]["photo_count"] == 10:
+                break
+            time.sleep(0.1)
+        suite.check("T11 新批 4 张已整批入账（清单可见，不等缩略图）",
+                    s_now["stats"]["photo_count"] == 10,
+                    f"count={s_now['stats']['photo_count']}")
+        suite.check("T11 快照显示 4 张缩略图 pending（当前用原图预览）",
+                    s_now["thumb_jobs"]["pending"] == 4
+                    and all(p["thumb_status"] == "pending"
+                            for p in s_now["photos"] if p["batch_name"] == "慢缩略图批"),
+                    json.dumps(s_now["thumb_jobs"], ensure_ascii=False))
+        # 服务端首屏（无 JS 表单重定向回来时）也要能渲染 pending 角位卡
+        html_st, _hp, html_raw = ad.get("/")
+        html_text = html_raw.decode("utf-8", "replace")
+        suite.check("T11 首页 HTML 含缩略图生成中标记与状态条",
+                    html_st == 200 and "thumb-pending-tag" in html_text
+                    and "缩略图生成中" in html_text and 'id="thumb-status"' in html_text,
+                    f"status={html_st}")
+        v_uploaded = s_now["version"]
+        p30 = photo_at(s_now, 30)["id"]
+        baseline_bid = next(b["id"] for b in s_now["batches"]
+                            if b["name"] == "并行基线批")
+
+        # —— 另一页动作 1：按“当时排图”确认 30°，必须秒成功、无 500
+        t0 = time.time()
+        st_c, p_c, _ = ad.post_json("/api/slots/30/confirm",
+                                    {"base_version": v_uploaded, "photo_id": p30})
+        dt_confirm = time.time() - t0
+        suite.check("T11 缩略图阻塞中确认 30° -> 200 且 <5s（不再卡 5s 后 500）",
+                    st_c == 200 and p_c.get("ok") and dt_confirm < 5.0,
+                    f"status={st_c} latency={dt_confirm:.2f}s payload={str(p_c)[:160]}")
+        s_after_confirm = snap(ad)
+        v_after_confirm = s_after_confirm["version"]
+        suite.check("T11 30° 确认已锁定、0° 锁定仍在",
+                    slot(s_after_confirm, 30)["confirmed"] is True
+                    and slot(s_after_confirm, 0)["confirmed"] is True)
+
+        # —— 另一页动作 2：保存批次标定更正 R0 0->10；两个锁定按新标定仍合规
+        #    （0° 照片换算 350° 差 10；30° 照片换算 20° 差 10），必须保留。
+        t0 = time.time()
+        st_k, p_k, _ = ad.post_json(f"/api/batches/{baseline_bid}/calibration",
+                                     {"name": "并行基线批", "ref_reading": 10,
+                                      "direction": "cw"})
+        dt_cal = time.time() - t0
+        suite.check("T11 缩略图阻塞中保存标定更正 -> 200 且 <5s",
+                    st_k == 200 and p_k.get("ok") and dt_cal < 5.0,
+                    f"status={st_k} latency={dt_cal:.2f}s payload={str(p_k)[:160]}")
+        suite.check("T11 仍合规的两处确认被保留（无失效解除）",
+                    p_k.get("invalidated") == []
+                    and slot(p_k["snapshot"], 0)["confirmed"] is True
+                    and slot(p_k["snapshot"], 30)["confirmed"] is True,
+                    json.dumps(p_k.get("invalidated"), ensure_ascii=False))
+        s_cal = snap(ad)
+        v_after_cal = s_cal["version"]
+        suite.check("T11 标定后 0° 配对角差变为 10°（最新标定生效）",
+                    slot(s_cal, 0)["diff"] == 10 and slot(s_cal, 30)["diff"] == 10,
+                    json.dumps([(x["angle"], x["diff"], x["confirmed"]) for x in s_cal["slots"]],
+                               ensure_ascii=False))
+
+        # —— 旧版本页面在缩略图期间提交：仍走 409 核对，快速返回而非 500
+        p60 = photo_at(s_cal, 60)["id"]
+        t0 = time.time()
+        st_old, p_old, _ = ad.post_json("/api/slots/60/confirm",
+                                        {"base_version": v_after_confirm, "photo_id": p60})
+        dt_old = time.time() - t0
+        suite.check("T11 旧版本确认 -> 409 stale 且快速返回",
+                    st_old == 409 and p_old.get("error") == "stale" and dt_old < 5.0,
+                    f"status={st_old} latency={dt_old:.2f}s")
+        s_oldrej = snap(ad)
+        suite.check("T11 旧版被拒后版本/锁定不变",
+                    s_oldrej["version"] == v_after_cal
+                    and slot(s_oldrej, 60)["confirmed"] is False)
+
+        # —— 释放缩略图钩子，等待后台全部生成并切换预览
+        release_thumb.set()
+        th.join(timeout=30)
+        suite.check("T11 上传线程正常结束 201",
+                    upload_outcome.get("status") == 201
+                    and upload_outcome.get("payload", {}).get("added") == 4,
+                    str(upload_outcome)[:200])
+        worker.join_tasks(timeout=30)
+        imaging_mod.make_thumbnail = real_make_thumbnail
+
+        s_done = None
+        for _ in range(100):
+            s_done = snap(ad)
+            if s_done["thumb_jobs"]["pending"] == 0:
+                break
+            time.sleep(0.1)
+        suite.check("T11 缩略图全部就绪（ready=4 failed=0）",
+                    s_done["thumb_jobs"]["pending"] == 0
+                    and s_done["thumb_jobs"]["ready"] >= 10
+                    and s_done["thumb_jobs"]["failed"] == 0,
+                    json.dumps(s_done["thumb_jobs"], ensure_ascii=False))
+        new_photos = [p for p in s_done["photos"] if p["batch_name"] == "慢缩略图批"]
+        suite.check("T11 新批照片已切换到 /media/thumbs/ 且状态 ready",
+                    all(p["thumb_status"] == "ready" and p["thumb_url"].startswith("/media/thumbs/")
+                        for p in new_photos),
+                    json.dumps([(p["id"], p["thumb_status"], p["thumb_url"]) for p in new_photos],
+                               ensure_ascii=False))
+        thumb_files = list((Path(d) / "thumbs").glob("*.jpg"))
+        suite.check("T11 磁盘上缩略图文件已生成（>=10 张）", len(thumb_files) >= 10,
+                    f"thumbs={len(thumb_files)}")
+        suite.check("T11 缩略图回写不推进版本（排位照旧）",
+                    s_done["version"] == v_after_cal,
+                    f"{s_done['version']} != {v_after_cal}")
+        assign_after_cal = {x["angle"]: (x["photo"]["id"] if x["photo"] else None)
+                            for x in s_cal["slots"]}
+        assign_done = {x["angle"]: (x["photo"]["id"] if x["photo"] else None)
+                       for x in s_done["slots"]}
+        suite.check("T11 缩略图切换后排位完全不变", assign_after_cal == assign_done)
+        suite.check("T11 另一页办成的两处确认在缩略图切换后照留",
+                    slot(s_done, 0)["confirmed"] is True
+                    and slot(s_done, 30)["confirmed"] is True)
+        print(f"  [timing] 阻塞窗口中确认耗时 {dt_confirm*1000:.0f}ms、"
+              f"标定耗时 {dt_cal*1000:.0f}ms、旧版拒绝耗时 {dt_old*1000:.0f}ms")
+    finally:
+        try:
+            imaging_mod.make_thumbnail = real_make_thumbnail  # type: ignore[possibly-undefined]
+        except Exception:
+            pass
+        try:
+            release_thumb.set()  # type: ignore[possibly-undefined]
+        except Exception:
+            pass
+        try:
+            worker.shutdown(timeout=10)
+        except Exception:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_batch_rollback(suite: Suite) -> None:
+    """T12 整批退回：原片保存失败 / 入账上限失败（含并发竞争）/ 入账阶段异常，
+    都必须做到清单与排图不显示本批照片、新建批次一并撤销、已落盘原图清理；
+    其它批次与已办数据不受影响。"""
+    suite.section("T12 上传整批退回与新建批次回滚")
+    import shutil
+    from app import create_app
+    from app import services
+    from app.db import connect
+
+    # ---- R1：混合批次中第 2 张不是图片 -> 整批 400，无任何入库/建批/残留文件
+    d1 = tempfile.mkdtemp(prefix="ring-selftest-rollback-r1-")
+    app1 = create_app(data_dir=d1)
+    ad1 = FlaskAdapter(app1)
+    w1 = app1.extensions["thumb_worker"]
+    try:
+        files = [("photos", "ok1.png", png_bytes((10, 20, 30), 1)),
+                 ("photos", "bad.txt", non_image_bytes()),
+                 ("photos", "ok2.png", png_bytes((40, 50, 60), 2))]
+        st, payload, _ = ad1.upload(
+            "/api/upload",
+            {"new_batch_name": "退回-坏片批", "new_ref_reading": "0",
+             "new_direction": "cw", "readings": ["0", "30", "60"]},
+            files,
+        )
+        suite.check("R1 含非图片的整批 -> 400",
+                    st == 400 and payload.get("error") == "validation", f"{st} {str(payload)[:160]}")
+        s1 = snap(ad1)
+        suite.check("R1 退回后照片数=0、批次=0（清单/排图不显示）",
+                    s1["stats"]["photo_count"] == 0 and s1["stats"]["batch_count"] == 0,
+                    json.dumps(s1["stats"], ensure_ascii=False))
+        suite.check("R1 不存在名为「退回-坏片批」的批次",
+                    all(b["name"] != "退回-坏片批" for b in s1["batches"]))
+        up_files = list((Path(d1) / "uploads").iterdir()) if (Path(d1) / "uploads").exists() else []
+        th_files = list((Path(d1) / "thumbs").iterdir()) if (Path(d1) / "thumbs").exists() else []
+        suite.check("R1 已暂存原图全部清理（uploads 空、thumbs 空）",
+                    up_files == [] and th_files == [], f"uploads={up_files} thumbs={th_files}")
+        c = connect(Path(d1) / "ring.db")
+        nb = c.execute("SELECT COUNT(*) AS c FROM batches").fetchone()["c"]
+        np = c.execute("SELECT COUNT(*) AS c FROM photos").fetchone()["c"]
+        c.close()
+        suite.check("R1 数据库 batches/photos 均为 0", nb == 0 and np == 0, f"batches={nb} photos={np}")
+    finally:
+        w1.shutdown(timeout=5)
+        shutil.rmtree(d1, ignore_errors=True)
+
+    # ---- R2：库内已满 24，新批次再传 2 张 -> 入账时重核上限拒绝，新批撤销+文件清理
+    d2 = tempfile.mkdtemp(prefix="ring-selftest-rollback-r2-")
+    app2 = create_app(data_dir=d2)
+    ad2 = FlaskAdapter(app2)
+    w2 = app2.extensions["thumb_worker"]
+    try:
+        fill = [("photos", f"full-{i}.png", png_bytes((i * 7 % 255, 100, 100), 300 + i))
+                for i in range(24)]
+        st, payload, _ = ad2.upload(
+            "/api/upload",
+            {"new_batch_name": "满库批", "new_ref_reading": "0", "new_direction": "cw",
+             "readings": [str((i * 15) % 360) for i in range(24)]},
+            fill,
+        )
+        suite.check("R2 先传 24 张达到上限 -> 201", st == 201 and payload.get("added") == 24,
+                    f"{st} {str(payload)[:160]}")
+        w2.join_tasks(timeout=30)
+        st, payload, _ = ad2.upload(
+            "/api/upload",
+            {"new_batch_name": "超限新批", "new_ref_reading": "0", "new_direction": "cw",
+             "readings": ["0", "30"]},
+            [("photos", "over1.png", png_bytes((1, 2, 3), 11)),
+             ("photos", "over2.png", png_bytes((4, 5, 6), 12))],
+        )
+        suite.check("R2 满库后新批上传 2 张 -> 400 上限",
+                    st == 400 and payload.get("error") == "validation"
+                    and "24" in payload.get("message", ""), f"{st} {str(payload)[:200]}")
+        s2 = snap(ad2)
+        suite.check("R2 退回后仍为 24 张、仅「满库批」一个批次",
+                    s2["stats"]["photo_count"] == 24
+                    and [b["name"] for b in s2["batches"]] == ["满库批"],
+                    json.dumps([b["name"] for b in s2["batches"]], ensure_ascii=False))
+        up_count = len(list((Path(d2) / "uploads").glob("*")))
+        suite.check("R2 被拒 2 张原图已清理（uploads 恰 24 个文件）", up_count == 24,
+                    f"uploads files={up_count}")
+        c = connect(Path(d2) / "ring.db")
+        names = [r["name"] for r in c.execute("SELECT name FROM batches ORDER BY id").fetchall()]
+        pc = c.execute("SELECT COUNT(*) AS c FROM photos").fetchone()["c"]
+        c.close()
+        suite.check("R2 数据库无「超限新批」、photos=24", names == ["满库批"] and pc == 24,
+                    f"names={names} pc={pc}")
+    finally:
+        w2.shutdown(timeout=5)
+        shutil.rmtree(d2, ignore_errors=True)
+
+    # ---- R3：12 张基线 + 两个并发新批各 12 张；入账串行重核，恰一个成功，
+    #         失败方整批退回（批次撤销、文件清理），最终全库 24 张。
+    d3 = tempfile.mkdtemp(prefix="ring-selftest-rollback-r3-")
+    app3 = create_app(data_dir=d3)
+    ad3 = FlaskAdapter(app3)
+    ad3a = FlaskAdapter(app3)
+    ad3b = FlaskAdapter(app3)
+    w3 = app3.extensions["thumb_worker"]
+    try:
+        base12 = [("photos", f"base-{r}.png", png_bytes((30 + r // 3, 80, 200), r))
+                  for r in range(0, 360, 30)]
+        st, payload, _ = ad3.upload(
+            "/api/upload",
+            {"new_batch_name": "基线批", "new_ref_reading": "0", "new_direction": "cw",
+             "readings": [str(r) for r in range(0, 360, 30)]},
+            base12,
+        )
+        suite.check("R3 基线 12 张 -> 201", st == 201, f"{st} {payload}")
+        w3.join_tasks(timeout=20)
+        results: dict = {}
+
+        def concurrent_upload(tag, name, adapter):
+            files = [("photos", f"{tag}-{r}.png", png_bytes((r * 5 % 255, 90, 160), 80 + r))
+                     for r in range(12)]
+            st_u, p_u, _ = adapter.upload(
+                "/api/upload",
+                {"new_batch_name": name, "new_ref_reading": "0", "new_direction": "cw",
+                 "readings": [str(r * 30) for r in range(12)]},
+                files,
+            )
+            results[tag] = (st_u, p_u)
+
+        ta = threading.Thread(target=concurrent_upload, args=("A", "并发批A", ad3a))
+        tb = threading.Thread(target=concurrent_upload, args=("B", "并发批B", ad3b))
+        ta.start(); tb.start(); ta.join(60); tb.join(60)
+        statuses = sorted(v[0] for v in results.values())
+        suite.check("R3 两个并发批次结果为一个 201、一个 400",
+                    statuses == [201, 400], f"results={ {k: v[0] for k, v in results.items()} }")
+        winner = [tag for tag, (st_u, _) in results.items() if st_u == 201]
+        loser = [tag for tag, (st_u, _) in results.items() if st_u == 400]
+        suite.check("R3 失败方错误为 validation/上限",
+                    all(results[t][1].get("error") == "validation" for t in loser),
+                    str(results.get(loser[0], ("", {}))[1])[:160])
+        w3.join_tasks(timeout=30)
+        s3 = snap(ad3)
+        names = sorted(b["name"] for b in s3["batches"])
+        suite.check("R3 最终照片=24、批次=基线批+唯一获胜批",
+                    s3["stats"]["photo_count"] == 24 and names == sorted(["基线批", f"并发批{winner[0]}"])
+                    and f"并发批{loser[0]}" not in names,
+                    json.dumps(names, ensure_ascii=False))
+        up_count = len(list((Path(d3) / "uploads").glob("*")))
+        suite.check("R3 失败方 12 张原图已清理（uploads 恰 24）", up_count == 24,
+                    f"uploads={up_count}")
+        used = [x["photo"]["id"] for x in s3["slots"] if x["photo"]]
+        suite.check("R3 排图 12 位、照片不重复、角差全合规",
+                    len(used) == 12 and len(set(used)) == 12
+                    and all(x["diff"] <= 20 for x in s3["slots"] if x["photo"]))
+    finally:
+        w3.shutdown(timeout=5)
+        shutil.rmtree(d3, ignore_errors=True)
+
+    # ---- R4：入账阶段（求解/写库）抛异常 -> 事务回滚、批次撤销、文件清理；
+    #         之后服务仍可正常上传（证明连接/状态未被污染）。
+    d4 = tempfile.mkdtemp(prefix="ring-selftest-rollback-r4-")
+    app4 = create_app(data_dir=d4)
+    ad4 = FlaskAdapter(app4)
+    w4 = app4.extensions["thumb_worker"]
+    real_rearrange = services._rearrange
+
+    def boom(_conn):
+        raise RuntimeError("simulated commit-phase failure")
+
+    try:
+        services._rearrange = boom
+        st, payload, _ = ad4.upload(
+            "/api/upload",
+            {"new_batch_name": "入账失败批", "new_ref_reading": "0", "new_direction": "cw",
+             "readings": ["0", "30"]},
+            [("photos", "e1.png", png_bytes((10, 20, 30), 1)),
+             ("photos", "e2.png", png_bytes((40, 50, 60), 2))],
+        )
+        suite.check("R4 入账阶段异常 -> 500（错误处理兜底，不吞异常）",
+                    st == 500 and payload and payload.get("error") == "internal",
+                    f"{st} {str(payload)[:160]}")
+        s4 = snap(ad4)
+        suite.check("R4 异常回滚后照片=0、批次=0",
+                    s4["stats"]["photo_count"] == 0 and s4["stats"]["batch_count"] == 0,
+                    json.dumps(s4["stats"], ensure_ascii=False))
+        up_files = list((Path(d4) / "uploads").iterdir()) if (Path(d4) / "uploads").exists() else []
+        suite.check("R4 暂存原图已清理", up_files == [], f"uploads={up_files}")
+    finally:
+        services._rearrange = real_rearrange
+        w4.shutdown(timeout=5)
+        shutil.rmtree(d4, ignore_errors=True)
+
+    # R4 之后恢复正常服务
+    d5 = tempfile.mkdtemp(prefix="ring-selftest-rollback-r5-")
+    app5 = create_app(data_dir=d5)
+    ad5 = FlaskAdapter(app5)
+    w5 = app5.extensions["thumb_worker"]
+    try:
+        st, payload, _ = ad5.upload(
+            "/api/upload",
+            {"new_batch_name": "恢复批", "new_ref_reading": "0", "new_direction": "cw",
+             "readings": ["0"]},
+            [("photos", "ok.png", png_bytes((10, 20, 30), 1))],
+        )
+        suite.check("R5 回滚路径之后新应用上传仍 201", st == 201 and payload.get("added") == 1,
+                    f"{st} {str(payload)[:160]}")
+        w5.join_tasks(timeout=10)
+        s5 = snap(ad5)
+        suite.check("R5 新应用排图正常（0° 有图）",
+                    s5["stats"]["photo_count"] == 1 and photo_at(s5, 0) is not None)
+    finally:
+        w5.shutdown(timeout=5)
+        shutil.rmtree(d5, ignore_errors=True)
+
+
 def main() -> int:
     live_url = None
     if "--live" in sys.argv:
@@ -634,6 +1053,8 @@ def main() -> int:
         ad = FlaskAdapter(app)
         test_end_to_end(suite, ad, data_dir)
         test_confirm_compliance_guard(suite)
+        test_thumbnail_concurrency(suite)
+        test_batch_rollback(suite)
 
     ok = suite.summarize()
     return 0 if ok else 1
